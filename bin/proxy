@@ -1,0 +1,195 @@
+#!/bin/bash
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+unset PYTHONPATH PYTHONHOME
+export PIP_CONFIG_FILE=/dev/null
+export PIP_REQUIRE_VIRTUALENV=1
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  proxy --port PORT --domain API_HOST --worker WORKER_HOST
+  proxy --list
+  proxy --status PORT | --logs PORT | --restart PORT | --remove PORT
+  proxy --help
+USAGE
+}
+bad_usage() { usage >&2; exit 2; }
+die() { printf 'Proxy V1: %s\n' "$*" >&2; exit 1; }
+trap 'printf "Proxy V1: administration operation failed.\n" >&2; exit 1' ERR
+action=create
+port= domain= worker=
+case "${1:-}" in
+  --help) [[ $# == 1 ]] || bad_usage; usage; exit 0 ;;
+  --list) [[ $# == 1 ]] || bad_usage; action=list ;;
+  --status|--logs|--restart|--remove)
+    [[ $# == 2 && -n $2 && $2 != -* ]] || bad_usage
+    action=${1#--}
+    port=$2
+    ;;
+  *)
+    while (( $# )); do
+      [[ $# -ge 2 && -n $2 && $2 != -* ]] || bad_usage
+      case "$1" in
+        --port) [[ -z $port ]] || bad_usage; port=$2 ;;
+        --domain) [[ -z $domain ]] || bad_usage; domain=$2 ;;
+        --worker) [[ -z $worker ]] || bad_usage; worker=$2 ;;
+        *) bad_usage ;;
+      esac
+      shift 2
+    done
+    [[ -n $port && -n $domain && -n $worker ]] || bad_usage
+    ;;
+esac
+
+base=/opt/proxy
+project=$base/project
+helper=$project/app/config.py
+# Also allow read-only argument validation directly from the checkout.
+if [[ ! -f $helper ]]; then
+  helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/app/config.py"
+fi
+py() { python3 -I -B "$helper" "$@"; }
+if [[ $action == create ]]; then
+  if normalized=$(py validate-route "$port" "$domain" "$worker" || exit "$?"); then
+    IFS=$'\t' read -r port domain worker <<< "$normalized"
+  else
+    [[ $? == 2 ]] && bad_usage
+    die 'Could not validate route parameters.'
+  fi
+elif [[ $action != list ]]; then
+  if py validate-port "$port"; then
+    :
+  else
+    [[ $? == 2 ]] && bad_usage
+    die 'Could not validate the port.'
+  fi
+fi
+
+[[ $EUID == 0 ]] || die 'Run this command with sudo.'
+[[ -f $base/.proxy-v1 && ! -L $base/.proxy-v1 && $helper == "$project/app/config.py" ]] ||
+  die 'Run sudo bash ./install.sh first.'
+if [[ $action == create ]]; then
+  [[ -t 0 && -t 1 ]] || die 'Creating a port requires an interactive terminal.'
+fi
+
+# Keep mutations serialized, including rollback. Read-only commands do not hold this lock.
+if [[ $action == create || $action == restart || $action == remove ]]; then
+  exec 9>/run/proxy-admin.lock
+  flock -x 9 || die 'Cannot lock administration.'
+fi
+if [[ $action == list ]]; then
+  rows=$(py list) || exit 1
+  printf 'PORT\tPROVIDER\tWORKER\tSTATE\n'
+  if [[ -n $rows ]]; then
+    while IFS=$'\t' read -r port domain worker; do
+      state=$(systemctl show --property=ActiveState --value "proxy@$port.service") ||
+        die "Cannot determine state for port $port."
+      printf '%s\t%s\t%s\t%s\n' "$port" "$domain" "$worker" "$state"
+    done <<< "$rows"
+  fi
+  exit 0
+fi
+
+venv=$base/venvs/$port
+config=/etc/proxy/$port.json
+unit=proxy@$port.service
+template=/etc/systemd/system/proxy@.service
+exists() { [[ -e $1 || -L $1 ]]; }
+
+assert_template() {
+  local fragment
+  fragment=$(systemctl show -p FragmentPath --value "$unit") ||
+    die "Cannot inspect $unit."
+  [[ $fragment == "$template" ]] || die "$unit does not use the managed template."
+}
+
+owned_venv() {
+  [[ $venv == "$base/venvs/$port" && $port =~ ^[1-9][0-9]{3,4}$ ]] &&
+    [[ -d $base/venvs && ! -L $base/venvs && $(stat -c %u -- "$base/venvs") == 0 ]] &&
+    [[ -d $venv && ! -L $venv && $(stat -c %u -- "$venv") == 0 ]]
+}
+
+stop_disable() {
+  local state
+  systemctl stop "$unit" || return 1
+  state=$(systemctl show -p ActiveState --value "$unit") || return 1
+  [[ $state == inactive || $state == failed ]] || return 1
+  systemctl disable "$unit" || return 1
+}
+
+ready() {
+  systemctl is-active --quiet "$unit" &&
+    py probe "$port" &&
+    systemctl is-active --quiet "$unit"
+}
+
+rollback() {
+  local result=$?
+  trap - EXIT ERR
+  trap '' INT TERM HUP
+  if (( result != 0 )); then
+    if (( unit_attempted )) && ! stop_disable; then
+      printf 'Proxy V1: retained files for %s. Fix systemd, then run sudo proxy --remove %s.\n'         "$unit" "$port" >&2
+      exit 1
+    fi
+    if (( config_attempted )) && exists "$config"; then
+      py remove "$port" || printf 'Proxy V1: inspect %s before retrying.\n' "$config" >&2
+    fi
+    if (( venv_attempted )) && exists "$venv"; then
+      if ! owned_venv || ! rm -rf -- "$venv"; then
+        printf 'Proxy V1: inspect %s before retrying.\n' "$venv" >&2
+      fi
+    fi
+    printf 'Proxy V1: creation did not complete for port %s.\n' "$port" >&2
+  fi
+  exit "$result"
+}
+
+if [[ $action == create ]]; then
+  if exists "$config" || exists "$venv"; then die "Port $port already has managed resources."; fi
+  assert_template
+  service_state=$(systemctl show -p ActiveState --value "$unit")
+  enabled_state=$(systemctl show -p UnitFileState --value "$unit")
+  [[ $service_state == inactive || $service_state == failed ]] ||
+    die "$unit is already active or changing state."
+  [[ $enabled_state == disabled ]] || die "$unit is not a disabled template instance."
+  py check-new "$port" "$domain" "$worker" || exit 1
+
+  venv_attempted=0 config_attempted=0 unit_attempted=0
+  trap rollback EXIT
+  trap 'exit 1' INT TERM HUP
+  venv_attempted=1
+  python3 -I -m venv "$venv"
+  "$venv/bin/python" -I -m pip --isolated install --no-index --find-links="$base/wheels" \
+    -r "$project/requirements.lock"
+  "$venv/bin/python" -I -m pip check
+  "$venv/bin/python" -I -c 'import aiohttp, multidict, yarl'
+  config_attempted=1
+  py write "$port" "$domain" "$worker"
+  unit_attempted=1
+  systemctl enable --now "$unit"
+  ready || die "$unit failed readiness."
+  py show "$port"
+  exit 0
+fi
+
+assert_template
+py require "$port" || exit 1
+case "$action" in
+  status) systemctl --no-pager show -p Id -p ActiveState -p SubState -p UnitFileState -p MainPID "$unit" ;;
+  logs) journalctl --no-pager -u "$unit" ;;
+  restart)
+    systemctl restart "$unit"
+    ready || die "$unit failed readiness."
+    printf 'Restarted %s.\n' "$unit"
+    ;;
+  remove)
+    if exists "$venv"; then owned_venv || die "Unexpected environment path: $venv"; fi
+    stop_disable || die "Could not stop and disable $unit. Files retained."
+    if exists "$venv"; then rm -rf -- "$venv"; fi
+    py remove "$port"
+    printf 'Removed %s. Revoke its token separately in the Worker ROUTES_JSON secret.\n' "$unit"
+    ;;
+esac

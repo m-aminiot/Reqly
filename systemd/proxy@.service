@@ -1,0 +1,24 @@
+# Managed by Proxy V1
+[Unit]
+Description=Local API relay on port %i
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=/opt/proxy/project/app
+LoadCredential=route.json:/etc/proxy/%i.json
+ExecStart=/opt/proxy/venvs/%i/bin/python -B -u /opt/proxy/project/app/listener.py --port %i
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
